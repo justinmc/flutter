@@ -2270,13 +2270,18 @@ class WindowEntry {
   final WidgetBuilder builder;
 }
 
-/// The window manager provides a convenient way to render windows
-/// at the root of an application.
+/// The window manager renders top-level windows at the root of an application.
 ///
-/// Descendents of the [WindowManager] may access the [WindowRegistry] via
-/// [WindowRegistry.maybeOf] in order to register new windows. [WindowManager]
-/// listens on the [WindowRegistry] and renders the new windows using a
-/// [Window] widget as they are added or removed.
+/// Pass declaratively managed window widgets (such as [RegularWindow],
+/// [DialogWindow], [SatelliteWindow], or [Window]) to [windows]. When [windows]
+/// changes on rebuild, added windows are mounted and removed windows are
+/// unmounted. Give dynamic window widgets stable [Key]s (such as [ValueKey])
+/// so Flutter preserves each window's identity across list updates.
+///
+/// Descendants of the [WindowManager] may also access the [WindowRegistry] via
+/// [WindowRegistry.maybeOf] to register windows imperatively. [WindowManager]
+/// listens on the [WindowRegistry] and renders registered [WindowEntry]s
+/// alongside [windows].
 ///
 /// {@tool dartpad}
 /// An example usage might look like this, where the window manager wraps
@@ -2290,19 +2295,49 @@ class WindowEntry {
 ///
 /// See also:
 ///
-///  * [WindowRegistry], where window entries can be registered.
+///  * [RegularWindow], a declarative regular top-level window widget.
+///  * [DialogWindow], a declarative dialog window widget.
+///  * [WindowRegistry], where window entries can be registered imperatively.
 @internal
 class WindowManager extends StatefulWidget {
   /// Creates a window manager.
+  ///
+  /// The [windows] are rendered declaratively and updated whenever this widget
+  /// rebuilds.
   ///
   /// The [initialWindows] are registered with the [WindowRegistry] when the
   /// window manager is created.
   ///
   /// {@macro flutter.widgets.windowing.experimental}
   @internal
-  const WindowManager({super.key, required this.initialWindows});
+  const WindowManager({
+    super.key,
+    this.windows = const <Widget>[],
+    this.initialWindows = const <WindowEntry>[],
+  });
 
-  /// The initial windows to be registered and managed by this window manager.
+  /// Declaratively managed top-level window widgets.
+  ///
+  /// Each widget in this list must render a [View] (for example,
+  /// [RegularWindow], [DialogWindow], [SatelliteWindow], or [Window]) and may
+  /// be wrapped in non-[RenderObjectWidget]s such as [InheritedWidget]s.
+  ///
+  /// When this list changes on rebuild, widgets added to the list are mounted
+  /// and widgets removed from the list are unmounted. Give dynamic entries
+  /// stable [Key]s so each widget stays matched to its underlying native window.
+  ///
+  /// {@macro flutter.widgets.windowing.experimental}
+  @internal
+  final List<Widget> windows;
+
+  /// The initial windows to be registered and managed by this window manager's
+  /// [WindowRegistry].
+  ///
+  /// This list is read only when the state is initialized. For reactive,
+  /// declarative window management, pass window widgets to [windows] instead.
+  ///
+  /// {@macro flutter.widgets.windowing.experimental}
+  @internal
   final List<WindowEntry> initialWindows;
 
   @override
@@ -2319,19 +2354,1070 @@ class _WindowManagerState extends State<WindowManager> {
   }
 
   @override
+  void dispose() {
+    _registry.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return _WindowRegistryScope(
       registry: _registry,
       child: ListenableBuilder(
         listenable: _registry,
         builder: (BuildContext context, Widget? child) {
-          final List<Widget> subViews = _registry.windows.map((WindowEntry entry) {
-            return Window(controller: entry.controller, child: entry.builder(context));
-          }).toList();
+          final subViews = <Widget>[
+            ...widget.windows,
+            for (final WindowEntry entry in _registry.windows)
+              Window(controller: entry.controller, child: entry.builder(context)),
+          ];
 
           return ViewCollection(views: subViews);
         },
       ),
     );
+  }
+}
+
+BaseWindowController _resolveParentWindow(
+  BuildContext context,
+  BaseWindowController? explicitParent,
+  String widgetName,
+) {
+  if (explicitParent != null) {
+    return explicitParent;
+  }
+  final WindowScope? scope = context.getInheritedWidgetOfExactType<WindowScope>();
+  if (scope != null) {
+    return scope.controller;
+  }
+  throw FlutterError.fromParts(<DiagnosticsNode>[
+    ErrorSummary('No parent window found for $widgetName.'),
+    ErrorDescription(
+      '$widgetName requires either an explicit `parent` controller or an '
+      'enclosing WindowScope ancestor.',
+    ),
+    ErrorHint(
+      'Pass a BaseWindowController to `parent`, or mount $widgetName inside '
+      'a window (for example via a ViewAnchor).',
+    ),
+  ]);
+}
+
+/// A declarative widget that creates, updates, and destroys a regular top-level
+/// window.
+///
+/// Mounting this widget creates a [WindowController] and renders [child] into
+/// its [View] with a [WindowScope]. Updating declarative properties such as
+/// [title], [size], [constraints], [isMaximized], [isMinimized], or
+/// [isFullscreen] forwards those changes to the underlying controller.
+/// Unmounting this widget destroys and disposes the controller.
+///
+/// When the user attempts to close the window via the platform:
+///
+///  * If [onCloseRequested] is non-null, it is invoked and the window is not
+///    automatically destroyed, allowing the parent to remove this widget from
+///    the tree (or keep it open, for example to prompt about unsaved changes).
+///  * If [onCloseRequested] is null, the window is destroyed immediately and
+///    [onDestroyed] is invoked.
+///
+/// [onDestroyed] is invoked when the underlying window is destroyed externally
+/// (not as a result of this widget being unmounted).
+///
+/// This widget must be placed in a non-rendering zone of the widget tree, such
+/// as [WindowManager.windows] or [ViewCollection.views].
+///
+/// {@macro flutter.widgets.windowing.experimental}
+///
+/// See also:
+///
+///  * [Window], the low-level widget for rendering an externally owned
+///    [BaseWindowController].
+///  * [WindowManager], which renders a collection of top-level windows.
+@internal
+class RegularWindow extends StatefulWidget {
+  /// Creates a declarative regular window with an explicit [size].
+  ///
+  /// {@macro flutter.widgets.windowing.experimental}
+  @internal
+  const RegularWindow({
+    super.key,
+    required Size this.size,
+    this.constraints,
+    this.title,
+    this.isMaximized,
+    this.isMinimized,
+    this.isFullscreen,
+    this.onCloseRequested,
+    this.onDestroyed,
+    this.onControllerCreated,
+    required this.child,
+  }) : _shrinkWrap = false,
+       resizable = true;
+
+  /// Creates a declarative regular window that sizes itself to its content.
+  ///
+  /// {@macro flutter.widgets.windowing.experimental}
+  @internal
+  const RegularWindow.shrinkWrap({
+    super.key,
+    this.resizable = false,
+    this.constraints,
+    this.title,
+    this.isMaximized,
+    this.isMinimized,
+    this.isFullscreen,
+    this.onCloseRequested,
+    this.onDestroyed,
+    this.onControllerCreated,
+    required this.child,
+  }) : _shrinkWrap = true,
+       size = null;
+
+  final bool _shrinkWrap;
+
+  /// The preferred content size of the window, or null when created with
+  /// [RegularWindow.shrinkWrap].
+  ///
+  /// Changing this value on rebuild requests a resize via
+  /// [WindowController.setSize]. Rebuilding with the same value preserves any
+  /// user-initiated resize.
+  @internal
+  final Size? size;
+
+  /// Whether the user can resize the window.
+  ///
+  /// Only used by [RegularWindow.shrinkWrap]; sized windows are always
+  /// resizable.
+  @internal
+  final bool resizable;
+
+  /// The minimum and maximum size constraints of the window.
+  @internal
+  final BoxConstraints? constraints;
+
+  /// The title displayed by the platform for this window.
+  @internal
+  final String? title;
+
+  /// Whether the window should be maximized.
+  ///
+  /// If null, the maximized state is not modified by this widget.
+  @internal
+  final bool? isMaximized;
+
+  /// Whether the window should be minimized.
+  ///
+  /// If null, the minimized state is not modified by this widget.
+  @internal
+  final bool? isMinimized;
+
+  /// Whether the window should be in fullscreen mode.
+  ///
+  /// If null, the fullscreen state is not modified by this widget.
+  @internal
+  final bool? isFullscreen;
+
+  /// Called when the user requests to close the window.
+  ///
+  /// When provided, the window is not automatically destroyed; remove this
+  /// widget from the tree to close it. When null, the window is destroyed
+  /// automatically.
+  @internal
+  final VoidCallback? onCloseRequested;
+
+  /// Called when the native window is destroyed externally (not by unmounting
+  /// this widget).
+  @internal
+  final VoidCallback? onDestroyed;
+
+  /// Called once after the underlying [WindowController] is created.
+  ///
+  /// Use this as an escape hatch for imperative commands such as
+  /// [WindowController.activate] or passing this window as a parent to a
+  /// sibling [DialogWindow] or [SatelliteWindow].
+  @internal
+  final ValueChanged<WindowController>? onControllerCreated;
+
+  /// The widget rendered inside this window.
+  @internal
+  final Widget child;
+
+  @override
+  State<RegularWindow> createState() => _RegularWindowState();
+}
+
+class _RegularWindowState extends State<RegularWindow> {
+  late final WindowController _controller;
+  bool _disposing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final delegate = _DeclarativeWindowControllerDelegate(this);
+    if (widget._shrinkWrap) {
+      _controller = WindowController.shrinkWrap(
+        resizable: widget.resizable,
+        constraints: widget.constraints,
+        title: widget.title,
+        delegate: delegate,
+      );
+    } else {
+      _controller = WindowController(
+        size: widget.size!,
+        constraints: widget.constraints,
+        title: widget.title,
+        delegate: delegate,
+      );
+    }
+    if (widget.isMaximized != null) {
+      _controller.setMaximized(widget.isMaximized!);
+    }
+    if (widget.isMinimized != null) {
+      _controller.setMinimized(widget.isMinimized!);
+    }
+    if (widget.isFullscreen != null) {
+      _controller.setFullscreen(widget.isFullscreen!);
+    }
+    widget.onControllerCreated?.call(_controller);
+  }
+
+  void _handleExternalDestroyed() {
+    if (_disposing) {
+      return;
+    }
+    if (mounted) {
+      setState(() {});
+    }
+    widget.onDestroyed?.call();
+  }
+
+  @override
+  void didUpdateWidget(RegularWindow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    assert(
+      widget._shrinkWrap == oldWidget._shrinkWrap,
+      'Cannot switch a RegularWindow between sized and shrinkWrap modes. '
+      'Use a different Key to recreate the window.',
+    );
+    if (_controller.isDestroyed) {
+      return;
+    }
+    if (widget.title != oldWidget.title && widget.title != null) {
+      _controller.setTitle(widget.title!);
+    }
+    if (widget.constraints != oldWidget.constraints) {
+      _controller.setConstraints(widget.constraints ?? const BoxConstraints());
+    }
+    if (!widget._shrinkWrap && widget.size != oldWidget.size && widget.size != null) {
+      _controller.setSize(widget.size!);
+    }
+    if (widget.isMaximized != oldWidget.isMaximized && widget.isMaximized != null) {
+      _controller.setMaximized(widget.isMaximized!);
+    }
+    if (widget.isMinimized != oldWidget.isMinimized && widget.isMinimized != null) {
+      _controller.setMinimized(widget.isMinimized!);
+    }
+    if (widget.isFullscreen != oldWidget.isFullscreen && widget.isFullscreen != null) {
+      _controller.setFullscreen(widget.isFullscreen!);
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposing = true;
+    if (!_controller.isDestroyed) {
+      _controller.destroy();
+    }
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_controller.isDestroyed) {
+      return const ViewCollection(views: <Widget>[]);
+    }
+    return Window(controller: _controller, child: widget.child);
+  }
+}
+
+class _DeclarativeWindowControllerDelegate with WindowControllerDelegate {
+  _DeclarativeWindowControllerDelegate(this._state);
+
+  final _RegularWindowState _state;
+
+  @override
+  void onWindowCloseRequested(WindowController controller) {
+    if (_state._disposing) {
+      return;
+    }
+    final VoidCallback? callback = _state.widget.onCloseRequested;
+    if (callback != null) {
+      callback();
+    } else {
+      controller.destroy();
+    }
+  }
+
+  @override
+  void onWindowDestroyed() {
+    _state._handleExternalDestroyed();
+  }
+}
+
+/// A declarative widget that creates, updates, and destroys a dialog window.
+///
+/// Mounting this widget creates a [DialogWindowController] and renders [child]
+/// into its [View] with a [WindowScope]. If [parent] is null, the dialog is
+/// modeless; if [parent] is non-null, the dialog is modal to [parent].
+///
+/// Updating [title], [size], [constraints], or [isMinimized] forwards those
+/// changes to the underlying controller. Unmounting this widget destroys and
+/// disposes the controller.
+///
+/// {@macro flutter.widgets.windowing.experimental}
+@internal
+class DialogWindow extends StatefulWidget {
+  /// Creates a declarative dialog window with an explicit [size].
+  ///
+  /// {@macro flutter.widgets.windowing.experimental}
+  @internal
+  const DialogWindow({
+    super.key,
+    required Size this.size,
+    this.constraints,
+    this.parent,
+    this.title,
+    this.isMinimized,
+    this.onCloseRequested,
+    this.onDestroyed,
+    this.onControllerCreated,
+    required this.child,
+  }) : _shrinkWrap = false,
+       resizable = true;
+
+  /// Creates a declarative dialog window that sizes itself to its content.
+  ///
+  /// {@macro flutter.widgets.windowing.experimental}
+  @internal
+  const DialogWindow.shrinkWrap({
+    super.key,
+    this.resizable = false,
+    this.constraints,
+    this.parent,
+    this.title,
+    this.isMinimized,
+    this.onCloseRequested,
+    this.onDestroyed,
+    this.onControllerCreated,
+    required this.child,
+  }) : _shrinkWrap = true,
+       size = null;
+
+  final bool _shrinkWrap;
+
+  /// The preferred content size of the dialog, or null when created with
+  /// [DialogWindow.shrinkWrap].
+  @internal
+  final Size? size;
+
+  /// Whether the user can resize the dialog.
+  @internal
+  final bool resizable;
+
+  /// The minimum and maximum size constraints of the dialog.
+  @internal
+  final BoxConstraints? constraints;
+
+  /// The parent window of this dialog.
+  ///
+  /// If null, the dialog is modeless. If non-null, the dialog is modal to
+  /// [parent].
+  @internal
+  final BaseWindowController? parent;
+
+  /// The title displayed by the platform for this dialog.
+  @internal
+  final String? title;
+
+  /// Whether the dialog should be minimized.
+  @internal
+  final bool? isMinimized;
+
+  /// Called when the user requests to close the dialog.
+  ///
+  /// When provided, the dialog is not automatically destroyed; remove this
+  /// widget from the tree to close it. When null, the dialog is destroyed
+  /// automatically.
+  @internal
+  final VoidCallback? onCloseRequested;
+
+  /// Called when the native dialog is destroyed externally (not by unmounting
+  /// this widget).
+  @internal
+  final VoidCallback? onDestroyed;
+
+  /// Called once after the underlying [DialogWindowController] is created.
+  @internal
+  final ValueChanged<DialogWindowController>? onControllerCreated;
+
+  /// The widget rendered inside this dialog.
+  @internal
+  final Widget child;
+
+  @override
+  State<DialogWindow> createState() => _DialogWindowState();
+}
+
+class _DeclarativeDialogWindowControllerDelegate with DialogWindowControllerDelegate {
+  _DeclarativeDialogWindowControllerDelegate(this._state);
+
+  final _DialogWindowState _state;
+
+  @override
+  void onWindowCloseRequested(DialogWindowController controller) {
+    if (_state._disposing) {
+      return;
+    }
+    final VoidCallback? callback = _state.widget.onCloseRequested;
+    if (callback != null) {
+      callback();
+    } else {
+      controller.destroy();
+    }
+  }
+
+  @override
+  void onWindowDestroyed() {
+    _state._handleExternalDestroyed();
+  }
+}
+
+class _DialogWindowState extends State<DialogWindow> {
+  late final DialogWindowController _controller;
+  bool _disposing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final delegate = _DeclarativeDialogWindowControllerDelegate(this);
+    if (widget._shrinkWrap) {
+      _controller = DialogWindowController.shrinkWrap(
+        resizable: widget.resizable,
+        constraints: widget.constraints,
+        parent: widget.parent,
+        title: widget.title,
+        delegate: delegate,
+      );
+    } else {
+      _controller = DialogWindowController(
+        size: widget.size!,
+        constraints: widget.constraints,
+        parent: widget.parent,
+        title: widget.title,
+        delegate: delegate,
+      );
+    }
+    if (widget.isMinimized != null) {
+      _controller.setMinimized(widget.isMinimized!);
+    }
+    widget.onControllerCreated?.call(_controller);
+  }
+
+  void _handleExternalDestroyed() {
+    if (_disposing) {
+      return;
+    }
+    if (mounted) {
+      setState(() {});
+    }
+    widget.onDestroyed?.call();
+  }
+
+  @override
+  void didUpdateWidget(DialogWindow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    assert(
+      widget._shrinkWrap == oldWidget._shrinkWrap,
+      'Cannot switch a DialogWindow between sized and shrinkWrap modes. '
+      'Use a different Key to recreate the dialog.',
+    );
+    assert(
+      widget.parent == oldWidget.parent,
+      'Cannot change the parent of a DialogWindow. Use a different Key to recreate the dialog.',
+    );
+    if (_controller.isDestroyed) {
+      return;
+    }
+    if (widget.title != oldWidget.title && widget.title != null) {
+      _controller.setTitle(widget.title!);
+    }
+    if (widget.constraints != oldWidget.constraints) {
+      _controller.setConstraints(widget.constraints ?? const BoxConstraints());
+    }
+    if (!widget._shrinkWrap && widget.size != oldWidget.size && widget.size != null) {
+      _controller.setSize(widget.size!);
+    }
+    if (widget.isMinimized != oldWidget.isMinimized && widget.isMinimized != null) {
+      _controller.setMinimized(widget.isMinimized!);
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposing = true;
+    if (!_controller.isDestroyed) {
+      _controller.destroy();
+    }
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_controller.isDestroyed) {
+      return const ViewCollection(views: <Widget>[]);
+    }
+    return Window(controller: _controller, child: widget.child);
+  }
+}
+
+/// A declarative widget that creates, updates, and destroys a popup window.
+///
+/// Mounting this widget creates a [PopupWindowController] anchored at
+/// [anchorRect] using [positioner] and renders [child] into its [View] with a
+/// [WindowScope]. If [parent] is omitted, it defaults to the enclosing
+/// [WindowScope]'s controller (for example when mounted in [ViewAnchor.view]).
+///
+/// Updating [anchorRect], [positioner], or [constraints] forwards those changes
+/// to the underlying controller. Unmounting this widget destroys and disposes
+/// the controller. When the platform dismisses the popup (for example when
+/// another window receives focus), [onDestroyed] is invoked.
+///
+/// {@macro flutter.widgets.windowing.experimental}
+@internal
+class PopupWindow extends StatefulWidget {
+  /// Creates a declarative popup window.
+  ///
+  /// {@macro flutter.widgets.windowing.experimental}
+  @internal
+  const PopupWindow({
+    super.key,
+    this.parent,
+    required this.anchorRect,
+    required this.positioner,
+    this.constraints,
+    this.onDestroyed,
+    this.onControllerCreated,
+    required this.child,
+  });
+
+  /// The parent window of this popup.
+  ///
+  /// If null, the enclosing [WindowScope]'s controller is used.
+  @internal
+  final BaseWindowController? parent;
+
+  /// The rectangle in the parent window's logical coordinate space to which
+  /// this popup is anchored.
+  @internal
+  final Rect anchorRect;
+
+  /// Positioning rules for placing this popup relative to [anchorRect].
+  @internal
+  final WindowPositioner positioner;
+
+  /// The minimum and maximum size constraints of the popup.
+  @internal
+  final BoxConstraints? constraints;
+
+  /// Called when the native popup is destroyed externally (for example when
+  /// dismissed by clicking outside or when the parent window closes).
+  @internal
+  final VoidCallback? onDestroyed;
+
+  /// Called once after the underlying [PopupWindowController] is created.
+  @internal
+  final ValueChanged<PopupWindowController>? onControllerCreated;
+
+  /// The widget rendered inside this popup.
+  @internal
+  final Widget child;
+
+  @override
+  State<PopupWindow> createState() => _PopupWindowState();
+}
+
+class _DeclarativePopupWindowControllerDelegate with PopupWindowControllerDelegate {
+  _DeclarativePopupWindowControllerDelegate(this._state);
+
+  final _PopupWindowState _state;
+
+  @override
+  void onWindowDestroyed() {
+    _state._handleExternalDestroyed();
+  }
+}
+
+class _PopupWindowState extends State<PopupWindow> {
+  late final PopupWindowController _controller;
+  bool _disposing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (!isWindowingEnabled) {
+      throw UnsupportedError(_kWindowingDisabledErrorMessage);
+    }
+    final BaseWindowController parent = _resolveParentWindow(context, widget.parent, 'PopupWindow');
+    _controller = PopupWindowController(
+      parent: parent,
+      anchorRect: widget.anchorRect,
+      positioner: widget.positioner,
+      constraints: widget.constraints,
+      delegate: _DeclarativePopupWindowControllerDelegate(this),
+    );
+    widget.onControllerCreated?.call(_controller);
+  }
+
+  void _handleExternalDestroyed() {
+    if (_disposing) {
+      return;
+    }
+    if (mounted) {
+      setState(() {});
+    }
+    widget.onDestroyed?.call();
+  }
+
+  @override
+  void didUpdateWidget(PopupWindow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    assert(
+      widget.parent == oldWidget.parent,
+      'Cannot change the parent of a PopupWindow. Use a different Key to recreate the popup.',
+    );
+    if (_controller.isDestroyed) {
+      return;
+    }
+    if (widget.constraints != oldWidget.constraints) {
+      _controller.setConstraints(widget.constraints ?? const BoxConstraints());
+    }
+    final anchorChanged = widget.anchorRect != oldWidget.anchorRect;
+    final positionerChanged = widget.positioner != oldWidget.positioner;
+    if (anchorChanged || positionerChanged) {
+      _controller.updatePosition(
+        anchorRect: anchorChanged ? widget.anchorRect : null,
+        positioner: positionerChanged ? widget.positioner : null,
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposing = true;
+    if (!_controller.isDestroyed) {
+      _controller.destroy();
+    }
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_controller.isDestroyed) {
+      return const ViewCollection(views: <Widget>[]);
+    }
+    return Window(controller: _controller, child: widget.child);
+  }
+}
+
+/// A declarative widget that creates, updates, and destroys a tooltip window.
+///
+/// Mounting this widget creates a [TooltipWindowController] anchored at
+/// [anchorRect] using [positioner] and renders [child] into its [View] with a
+/// [WindowScope]. If [parent] is omitted, it defaults to the enclosing
+/// [WindowScope]'s controller (for example when mounted in [ViewAnchor.view]).
+///
+/// Updating [anchorRect], [positioner], or [constraints] forwards those changes
+/// to the underlying controller. Unmounting this widget destroys and disposes
+/// the controller.
+///
+/// {@macro flutter.widgets.windowing.experimental}
+@internal
+class TooltipWindow extends StatefulWidget {
+  /// Creates a declarative tooltip window.
+  ///
+  /// {@macro flutter.widgets.windowing.experimental}
+  @internal
+  const TooltipWindow({
+    super.key,
+    this.parent,
+    required this.anchorRect,
+    required this.positioner,
+    this.constraints = const BoxConstraints(),
+    this.onDestroyed,
+    this.onControllerCreated,
+    required this.child,
+  });
+
+  /// The parent window of this tooltip.
+  ///
+  /// If null, the enclosing [WindowScope]'s controller is used.
+  @internal
+  final BaseWindowController? parent;
+
+  /// The rectangle in the parent window's logical coordinate space to which
+  /// this tooltip is anchored.
+  @internal
+  final Rect anchorRect;
+
+  /// Positioning rules for placing this tooltip relative to [anchorRect].
+  @internal
+  final WindowPositioner positioner;
+
+  /// The minimum and maximum size constraints of the tooltip.
+  @internal
+  final BoxConstraints constraints;
+
+  /// Called when the native tooltip is destroyed externally (for example when
+  /// its parent window closes).
+  @internal
+  final VoidCallback? onDestroyed;
+
+  /// Called once after the underlying [TooltipWindowController] is created.
+  @internal
+  final ValueChanged<TooltipWindowController>? onControllerCreated;
+
+  /// The widget rendered inside this tooltip.
+  @internal
+  final Widget child;
+
+  @override
+  State<TooltipWindow> createState() => _TooltipWindowState();
+}
+
+class _DeclarativeTooltipWindowControllerDelegate with TooltipWindowControllerDelegate {
+  _DeclarativeTooltipWindowControllerDelegate(this._state);
+
+  final _TooltipWindowState _state;
+
+  @override
+  void onWindowDestroyed() {
+    _state._handleExternalDestroyed();
+  }
+}
+
+class _TooltipWindowState extends State<TooltipWindow> {
+  late final TooltipWindowController _controller;
+  bool _disposing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (!isWindowingEnabled) {
+      throw UnsupportedError(_kWindowingDisabledErrorMessage);
+    }
+    final BaseWindowController parent = _resolveParentWindow(
+      context,
+      widget.parent,
+      'TooltipWindow',
+    );
+    _controller = TooltipWindowController(
+      parent: parent,
+      anchorRect: widget.anchorRect,
+      positioner: widget.positioner,
+      constraints: widget.constraints,
+      delegate: _DeclarativeTooltipWindowControllerDelegate(this),
+    );
+    widget.onControllerCreated?.call(_controller);
+  }
+
+  void _handleExternalDestroyed() {
+    if (_disposing) {
+      return;
+    }
+    if (mounted) {
+      setState(() {});
+    }
+    widget.onDestroyed?.call();
+  }
+
+  @override
+  void didUpdateWidget(TooltipWindow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    assert(
+      widget.parent == oldWidget.parent,
+      'Cannot change the parent of a TooltipWindow. Use a different Key to recreate the tooltip.',
+    );
+    if (_controller.isDestroyed) {
+      return;
+    }
+    if (widget.constraints != oldWidget.constraints) {
+      _controller.setConstraints(widget.constraints);
+    }
+    final anchorChanged = widget.anchorRect != oldWidget.anchorRect;
+    final positionerChanged = widget.positioner != oldWidget.positioner;
+    if (anchorChanged || positionerChanged) {
+      _controller.updatePosition(
+        anchorRect: anchorChanged ? widget.anchorRect : null,
+        positioner: positionerChanged ? widget.positioner : null,
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposing = true;
+    if (!_controller.isDestroyed) {
+      _controller.destroy();
+    }
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_controller.isDestroyed) {
+      return const ViewCollection(views: <Widget>[]);
+    }
+    return Window(controller: _controller, child: widget.child);
+  }
+}
+
+/// A declarative widget that creates, updates, and destroys a satellite window.
+///
+/// Mounting this widget creates a [SatelliteWindowController] and renders
+/// [child] into its [View] with a [WindowScope]. If [parent] is omitted, it
+/// defaults to the enclosing [WindowScope]'s controller.
+///
+/// Updating [parent] reparents the satellite window via
+/// [SatelliteWindowController.setParent]. Updating [title], [size], or
+/// [constraints] forwards those changes to the underlying controller.
+/// Unmounting this widget destroys and disposes the controller.
+///
+/// {@macro flutter.widgets.windowing.experimental}
+@internal
+class SatelliteWindow extends StatefulWidget {
+  /// Creates a declarative satellite window with an optional explicit [size].
+  ///
+  /// {@macro flutter.widgets.windowing.experimental}
+  @internal
+  const SatelliteWindow({
+    super.key,
+    this.parent,
+    required this.initialPositioner,
+    this.initialAnchorRect,
+    this.size,
+    this.constraints,
+    this.title,
+    this.onCloseRequested,
+    this.onDestroyed,
+    this.onControllerCreated,
+    required this.child,
+  }) : _shrinkWrap = false,
+       resizable = true;
+
+  /// Creates a declarative satellite window that sizes itself to its content.
+  ///
+  /// {@macro flutter.widgets.windowing.experimental}
+  @internal
+  const SatelliteWindow.shrinkWrap({
+    super.key,
+    this.parent,
+    required this.initialPositioner,
+    this.initialAnchorRect,
+    this.resizable = false,
+    this.constraints,
+    this.title,
+    this.onCloseRequested,
+    this.onDestroyed,
+    this.onControllerCreated,
+    required this.child,
+  }) : _shrinkWrap = true,
+       size = null;
+
+  final bool _shrinkWrap;
+
+  /// The parent window of this satellite.
+  ///
+  /// If null, the enclosing [WindowScope]'s controller is used. Updating this
+  /// property reparents the satellite window via
+  /// [SatelliteWindowController.setParent].
+  @internal
+  final BaseWindowController? parent;
+
+  /// Positioning rules applied the first time the satellite window is shown.
+  @internal
+  final WindowPositioner initialPositioner;
+
+  /// Optional initial anchor rectangle in the parent window's coordinate space.
+  @internal
+  final Rect? initialAnchorRect;
+
+  /// The preferred content size of the satellite window.
+  @internal
+  final Size? size;
+
+  /// Whether the user can resize the satellite window.
+  @internal
+  final bool resizable;
+
+  /// The minimum and maximum size constraints of the satellite window.
+  @internal
+  final BoxConstraints? constraints;
+
+  /// The title displayed by the platform for this satellite window.
+  @internal
+  final String? title;
+
+  /// Called when the user requests to close the satellite window.
+  ///
+  /// When provided, the window is not automatically destroyed; remove this
+  /// widget from the tree to close it. When null, the window is destroyed
+  /// automatically.
+  @internal
+  final VoidCallback? onCloseRequested;
+
+  /// Called when the native satellite window is destroyed externally (not by
+  /// unmounting this widget).
+  @internal
+  final VoidCallback? onDestroyed;
+
+  /// Called once after the underlying [SatelliteWindowController] is created.
+  @internal
+  final ValueChanged<SatelliteWindowController>? onControllerCreated;
+
+  /// The widget rendered inside this satellite window.
+  @internal
+  final Widget child;
+
+  @override
+  State<SatelliteWindow> createState() => _SatelliteWindowState();
+}
+
+class _DeclarativeSatelliteWindowControllerDelegate with SatelliteWindowControllerDelegate {
+  _DeclarativeSatelliteWindowControllerDelegate(this._state);
+
+  final _SatelliteWindowState _state;
+
+  @override
+  void onWindowCloseRequested(SatelliteWindowController controller) {
+    if (_state._disposing) {
+      return;
+    }
+    final VoidCallback? callback = _state.widget.onCloseRequested;
+    if (callback != null) {
+      callback();
+    } else {
+      controller.destroy();
+    }
+  }
+
+  @override
+  void onWindowDestroyed() {
+    _state._handleExternalDestroyed();
+  }
+}
+
+class _SatelliteWindowState extends State<SatelliteWindow> {
+  late final SatelliteWindowController _controller;
+  bool _disposing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (!isWindowingEnabled) {
+      throw UnsupportedError(_kWindowingDisabledErrorMessage);
+    }
+    final BaseWindowController parent = _resolveParentWindow(
+      context,
+      widget.parent,
+      'SatelliteWindow',
+    );
+    final delegate = _DeclarativeSatelliteWindowControllerDelegate(this);
+    if (widget._shrinkWrap) {
+      _controller = SatelliteWindowController.shrinkWrap(
+        parent: parent,
+        initialPositioner: widget.initialPositioner,
+        initialAnchorRect: widget.initialAnchorRect,
+        resizable: widget.resizable,
+        constraints: widget.constraints,
+        title: widget.title,
+        delegate: delegate,
+      );
+    } else {
+      _controller = SatelliteWindowController(
+        parent: parent,
+        initialPositioner: widget.initialPositioner,
+        initialAnchorRect: widget.initialAnchorRect,
+        size: widget.size,
+        constraints: widget.constraints,
+        title: widget.title,
+        delegate: delegate,
+      );
+    }
+    widget.onControllerCreated?.call(_controller);
+  }
+
+  void _handleExternalDestroyed() {
+    if (_disposing) {
+      return;
+    }
+    if (mounted) {
+      setState(() {});
+    }
+    widget.onDestroyed?.call();
+  }
+
+  @override
+  void didUpdateWidget(SatelliteWindow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    assert(
+      widget._shrinkWrap == oldWidget._shrinkWrap,
+      'Cannot switch a SatelliteWindow between sized and shrinkWrap modes. '
+      'Use a different Key to recreate the satellite window.',
+    );
+    if (_controller.isDestroyed) {
+      return;
+    }
+    if (widget.parent != oldWidget.parent) {
+      final BaseWindowController newParent = _resolveParentWindow(
+        context,
+        widget.parent,
+        'SatelliteWindow',
+      );
+      if (newParent != _controller.parent) {
+        _controller.setParent(newParent);
+      }
+    }
+    if (widget.title != oldWidget.title && widget.title != null) {
+      _controller.setTitle(widget.title!);
+    }
+    if (widget.constraints != oldWidget.constraints) {
+      _controller.setConstraints(widget.constraints ?? const BoxConstraints());
+    }
+    if (!widget._shrinkWrap && widget.size != oldWidget.size && widget.size != null) {
+      _controller.setSize(widget.size!);
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposing = true;
+    if (!_controller.isDestroyed) {
+      _controller.destroy();
+    }
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_controller.isDestroyed) {
+      return const ViewCollection(views: <Widget>[]);
+    }
+    return Window(controller: _controller, child: widget.child);
   }
 }

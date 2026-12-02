@@ -206,6 +206,7 @@ enum WindowPositionerAnchor {
 ///
 /// {@macro flutter.widgets.windowing.experimental}
 @internal
+@immutable
 class WindowPositionerConstraintAdjustment {
   const WindowPositionerConstraintAdjustment({
     this.flipX = false,
@@ -263,6 +264,23 @@ class WindowPositionerConstraintAdjustment {
   final bool resizeY;
 
   @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) {
+      return true;
+    }
+    return other is WindowPositionerConstraintAdjustment &&
+        other.flipX == flipX &&
+        other.flipY == flipY &&
+        other.slideX == slideX &&
+        other.slideY == slideY &&
+        other.resizeX == resizeX &&
+        other.resizeY == resizeY;
+  }
+
+  @override
+  int get hashCode => Object.hash(flipX, flipY, slideX, slideY, resizeX, resizeY);
+
+  @override
   String toString() =>
       'WindowPositionerConstraintAdjustment(flipX: $flipX, flipY: $flipY, slideX: $slideX, slideY: $slideY, resizeX: $resizeX, resizeY: $resizeY)';
 }
@@ -286,6 +304,7 @@ class WindowPositionerConstraintAdjustment {
 ///
 /// {@macro flutter.widgets.windowing.experimental}
 @internal
+@immutable
 class WindowPositioner {
   /// Const constructor for [WindowPositioner].
   const WindowPositioner({
@@ -507,6 +526,21 @@ class WindowPositioner {
 
     return defaultResult;
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) {
+      return true;
+    }
+    return other is WindowPositioner &&
+        other.parentAnchor == parentAnchor &&
+        other.childAnchor == childAnchor &&
+        other.offset == offset &&
+        other.constraintAdjustment == constraintAdjustment;
+  }
+
+  @override
+  int get hashCode => Object.hash(parentAnchor, childAnchor, offset, constraintAdjustment);
 
   @override
   String toString() {
