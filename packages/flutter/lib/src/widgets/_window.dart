@@ -2270,6 +2270,102 @@ class WindowEntry {
   final WidgetBuilder builder;
 }
 
+@internal
+class JustinsChildWindowManager extends StatefulWidget {
+  /// Creates a window manager.
+  ///
+  /// The [windows] are rendered declaratively and updated whenever this widget
+  /// rebuilds.
+  ///
+  /// The [initialWindows] are registered with the [WindowRegistry] when the
+  /// window manager is created.
+  ///
+  /// {@macro flutter.widgets.windowing.experimental}
+  @internal
+  JustinsChildWindowManager({super.key, required this.windows, required this.child})
+    : assert(windows.isNotEmpty);
+
+  /// Any potential windows to create as children of the current window.
+  ///
+  /// If this widget is disposed, it will destroy all of these windows.
+  ///
+  /// {@macro flutter.widgets.windowing.experimental}
+  @internal
+  final List<Widget> windows;
+
+  /// The normal widget tree to render in this window.
+  final Widget child;
+
+  @override
+  State<JustinsChildWindowManager> createState() => _JustinsChildWindowManagerState();
+}
+
+class _JustinsChildWindowManagerState extends State<JustinsChildWindowManager> {
+  @override
+  void initState() {
+    super.initState();
+  }
+
+  @override
+  void didUpdateWidget(JustinsChildWindowManager oldWidget) {
+    super.didUpdateWidget(oldWidget);
+  }
+
+  @override
+  void dispose() {
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      children: <Widget>[
+        ViewCollection(views: widget.windows),
+        widget.child,
+      ],
+    );
+  }
+}
+
+@internal
+class JustinsWindowManager extends StatefulWidget {
+  /// Creates a window manager.
+  ///
+  /// The [windows] are rendered declaratively and updated whenever this widget
+  /// rebuilds.
+  ///
+  /// The [initialWindows] are registered with the [WindowRegistry] when the
+  /// window manager is created.
+  ///
+  /// {@macro flutter.widgets.windowing.experimental}
+  @internal
+  JustinsWindowManager({super.key, required this.windows}) : assert(windows.isNotEmpty);
+
+  /// Declaratively managed top-level window widgets.
+  ///
+  /// Each widget in this list must render a [View] (for example,
+  /// [RegularWindow], [DialogWindow], [SatelliteWindow], or [Window]) and may
+  /// be wrapped in non-[RenderObjectWidget]s such as [InheritedWidget]s.
+  ///
+  /// When this list changes on rebuild, widgets added to the list are mounted
+  /// and widgets removed from the list are unmounted. Give dynamic entries
+  /// stable [Key]s so each widget stays matched to its underlying native window.
+  ///
+  /// {@macro flutter.widgets.windowing.experimental}
+  @internal
+  final List<Widget> windows;
+
+  @override
+  State<JustinsWindowManager> createState() => _JustinsWindowManagerState();
+}
+
+class _JustinsWindowManagerState extends State<JustinsWindowManager> {
+  @override
+  Widget build(BuildContext context) {
+    return ViewCollection(views: widget.windows);
+  }
+}
+
 /// The window manager renders top-level windows at the root of an application.
 ///
 /// Pass declaratively managed window widgets (such as [RegularWindow],
