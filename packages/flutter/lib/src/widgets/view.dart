@@ -831,7 +831,7 @@ class ViewAnchorLayoutBuilder extends StatefulWidget {
   /// Builds the side views using the [child]'s layout.
   ///
   /// Returns null if there is currently no anchored view.
-  final ViewAnchorLayoutWidgetBuilder viewBuilder;
+  final ViewAnchorLayoutWidgetBuilder? viewBuilder;
 
   /// The widget below this widget in the tree.
   ///
@@ -849,7 +849,9 @@ class _ViewAnchorLayoutBuilderState extends State<ViewAnchorLayoutBuilder> {
   @override
   Widget build(BuildContext context) {
     return ViewAnchor(
-      view: _DeferredViewBuilder(link: _link, builder: widget.viewBuilder),
+      view: widget.viewBuilder == null
+          ? null
+          : _DeferredViewBuilder(link: _link, builder: widget.viewBuilder!),
       child: _ViewAnchorTarget(link: _link, child: widget.child),
     );
   }
